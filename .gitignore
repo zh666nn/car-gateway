@@ -1,0 +1,16 @@
+# 编译产物
+*.o
+*.d
+car-daemon
+car-daemon-x86
+
+# 编辑器
+.vscode/*
+!.vscode/c_cpp_properties.json
+
+# 日志与临时
+*.log
+*.log.1
+
+# 单元测试产物
+tests/test_ringbuf
