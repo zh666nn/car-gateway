@@ -7,8 +7,11 @@ LDFLAGS  := -pthread -lrt
 SRCS := daemon/main.c \
         daemon/util/log.c \
         daemon/hal/sensor.c \
+        daemon/hal/actuator.c \
         daemon/core/ringbuf.c \
-        daemon/core/collector.c
+        daemon/core/alarm.c \
+        daemon/core/collector.c \
+        daemon/core/keywatcher.c
 OBJS := $(SRCS:.c=.o)
 
 TARGET := car-daemon
