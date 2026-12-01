@@ -1,0 +1,10 @@
+.qmake.stash
+Makefile*
+*.o
+*.moc
+moc_*.cpp
+moc_*.h
+moc_predefs.h
+car-ui
+tests/modbusclient_test
+tests/ui_smoke_test

@@ -1,64 +1,59 @@
-# 车载环境监控与报警终端（car-gateway）
+# 车载环境监控与报警终端
 
-基于 NXP i.MX6ULL 的嵌入式环境监控终端：从自写内核驱动读取温湿度，经环形缓冲
-交给业务层，实现阈值报警与硬件联动，并支持按键消音。
-
-核心设计目标是 **数据不丢、行为可预测**。
-
-- 当前版本：`v0.2-w2`
-- 平台：i.MX6ULL（Cortex-A7）+ Linux 4.1.15
-- 语言：C99 / POSIX
+基于 i.MX6ULL 的 Linux 车载环境监测系统。从自写内核驱动到 Qt 图形界面的完整链路：
+AHT20/BMP280 传感器采集 → 报警状态机 → Modbus TCP 从站 → 本地仪表盘 + 远程上位机。
 
 ---
 
-## 硬件
+## 功能特性
 
-| 项目 | 型号 / 接口 |
-|---|---|
-| 主控 | NXP i.MX6ULL，Cortex-A7 @792MHz，512MB DDR3 |
-| 温度湿度 | AHT20，I2C，地址 `0x38` |
-| 气压 | BMP280，I2C，地址 `0x77` |
-| LED | GPIO1_IO03（低电平点亮） |
-| 蜂鸣器 | GPIO5_IO01（低电平驱动） |
-| 按键 | GPIO1_IO18（input 子系统） |
-| 显示 | 4.3 寸 RGB 屏（W4 使用） |
-| 系统 | Linux 4.1.15 + buildroot rootfs |
-
-所有外设驱动均为手写内核模块（见 `drivers/`），不使用 `gpio-leds` / `gpio-keys`
-等标准框架，目的是完整掌握字符设备、input 子系统与 IIO 框架。
+- **双传感器采集**：AHT20（温湿度，`/dev/aht20`）+ BMP280（温度/气压，IIO 子系统），500ms 周期
+- **报警状态机**：高温/高湿双条件，带 2℃ / 7%RH 滞回；板上物理按键消音（锁存到环境恢复）
+- **本地联动**：报警时 LED 闪烁 + 蜂鸣器响；支持手动控制 LED（灭/亮/闪）与蜂鸣器
+- **Modbus TCP 从站**：`0.0.0.0:502`，支持 `0x03` 读保持寄存器、`0x06` 写单寄存器，epoll 多客户端
+- **Qt 仪表盘**：全屏 800×480，实时温湿度 + 报警状态 + 连接状态 + 120 点温度趋势曲线
+- **故障自恢复**：传感器读失败自动重开、Modbus 客户端断线重连、按键设备热插拔重连
+- **文件日志**：带级别/时间戳/文件行号，10MB 自动轮转
 
 ---
 
-## 架构
+## 系统架构
 
 ```
-        ┌─────────────────────────────────────────────┐
-        │  应用层   控制台输出（W4 起替换为 Qt 界面）     │
-        └──────────────────────┬──────────────────────┘
-                               │ ringbuf（容量 64）
-        ┌──────────────────────▼──────────────────────┐
-        │  业务层                                     │
-        │  ├─ alarm.c        报警状态机（滞回 + 锁存）  │
-        │  └─ collector.c    采集线程（500ms 周期）     │
-        └──────────────────────┬──────────────────────┘
-                               │ struct aht20_data
-        ┌──────────────────────▼──────────────────────┐
-        │  HAL 层                                     │
-        │  ├─ sensor.c   唯一知道 /dev/aht20 的地方    │
-        │  └─ actuator.c 唯一知道 /dev/car_led 的地方   │
-        └──────────────────────┬──────────────────────┘
-                               │ read() / write()
-        ┌──────────────────────▼──────────────────────┐
-        │  内核层                                     │
-        │  aht20.ko  led.ko  beep.ko  key.ko  bmp280.ko│
-        └─────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│                        应用层                                  │
+│  ┌─────────────┐        Modbus TCP        ┌───────────────┐   │
+│  │  PC 上位机  │ ───────────────────────► │  car-daemon   │   │
+│  │ mbpoll / py  │          :502            │  采集线程      │   │
+│  └─────────────┘                           │  报警状态机    │   │
+│                                            │  Modbus 从站   │   │
+│  ┌─────────────┐       127.0.0.1:502      │  日志模块      │   │
+│  │  car-ui     │ ───────────────────────► │               │   │
+│  │ Qt 仪表盘   │                           └───────┬───────┘   │
+│  └─────────────┘                                   │           │
+└────────────────────────────────────────────────────┼───────────┘
+                                                     │
+┌────────────────────────────────────────────────────▼───────────┐
+│                        内核层                                   │
+│  /dev/aht20    /dev/car_led    /dev/car_buzzer                 │
+│  /dev/input/eventN(mykey)      /sys/bus/iio/devices/           │
+│  ─────────────────────────────────────────────────────         │
+│  aht20.ko  led.ko  beep.ko  key.ko  bmp280.ko                  │
+└────────────────────────────────────────────────────────────────┘
 ```
 
-分层约束：
+### 数据流
 
-- **`hal/`** 是唯一允许出现 `/dev/xxx` 路径的地方
-- **`core/`** 不依赖具体硬件，可以在 PC 上编译和单元测试
-- **`util/`** 不依赖本项目任何其他模块
+```
+AHT20 ──I2C──► sensor.c ──► ringbuf(64) ──► collector 线程
+                                              │
+                                    ┌─────────┴─────────┐
+                                    ▼                   ▼
+                              alarm 状态机         Modbus 寄存器
+                                    │                   │
+                                    ▼                   ▼
+                            LED / 蜂鸣器         Qt / PC 上位机
+```
 
 ---
 
@@ -66,332 +61,324 @@
 
 ```
 car-gateway/
-├── daemon/
-│   ├── main.c                程序入口：接线、信号处理、主循环
-│   ├── hal/                  硬件抽象层
-│   │   ├── sensor.c/.h       AHT20 读取
-│   │   └── actuator.c/.h     LED / 蜂鸣器输出
-│   ├── core/                 业务逻辑
-│   │   ├── ringbuf.c/.h      环形缓冲（阻塞式，永不丢数据）
-│   │   ├── collector.c/.h    采集线程
-│   │   ├── alarm.c/.h        报警状态机（纯逻辑，可单测）
-│   │   └── keywatcher.c/.h   按键监听线程（input 子系统）
-│   └── util/
-│       └── log.c/.h          日志（原子追加 + 轮转）
-├── drivers/                  内核模块源码
-│   ├── aht20.c  led.c  beep.c  key.c  bmp280.c
+├── drivers/                 # 内核驱动（out-of-tree）
+│   ├── aht20.c              # I2C + misc
+│   ├── led.c                # platform + misc，支持定时闪烁
+│   ├── beep.c               # platform + misc
+│   ├── key.c                # platform + input
+│   ├── bmp280.c             # I2C + IIO
 │   └── Makefile
+├── daemon/
+│   ├── hal/                 # 硬件抽象：唯一接触 /dev 的层
+│   │   ├── sensor.c/h
+│   │   └── actuator.c/h
+│   ├── core/                # 与硬件无关的业务逻辑
+│   │   ├── ringbuf.c/h      # 环形缓冲（mutex + cond）
+│   │   ├── collector.c/h    # 采集线程
+│   │   ├── alarm.c/h        # 报警状态机
+│   │   └── keywatcher.c/h   # 按键监听线程
+│   ├── net/
+│   │   ├── regmap.h         # 寄存器地址表
+│   │   └── modbus.c/h       # Modbus TCP 从站（epoll）
+│   ├── util/
+│   │   └── log.c/h          # 日志模块
+│   └── main.c
+├── ui/                      # Qt5 界面
 ├── tests/
-│   ├── test_ringbuf.c
-│   └── test_alarm.c
-├── scripts/                  构建与部署脚本
-├── docs/
-│   └── 调试记录.md            真实踩过的坑，8 条
-├── Makefile
-└── README.md
+│   ├── test_alarm.c         # 报警状态机单元测试（PC 可跑）
+│   └── test_ringbuf.c
+├── scripts/
+│   ├── start.sh             # 板端一键启动
+│   ├── build_all.sh
+│   ├── modbus_client.py     # PC 端 Modbus 测试工具
+│   └── stress.py            # 并发压测
+└── docs/
+    └── 调试记录.md
 ```
+
+**分层约束**（设计上的硬规则）：
+
+| 层 | 允许做的事 | 禁止做的事 |
+|---|---|---|
+| `hal/` | 打开 `/dev/*`、`read`/`write`、解析协议 | 业务判断 |
+| `core/` | 状态机、缓冲、线程同步 | 出现任何 `/dev` 路径 |
+| `net/` | 协议编解码、socket | 直接访问硬件 |
+| `ui/` | 只通过 Modbus 取数 | 直接读 `/dev` |
 
 ---
 
-## 报警规则
+## 环境依赖
 
-### 阈值
+| 项目 | 版本 / 说明 |
+|---|---|
+| 开发板 | 正点原子 i.MX6ULL MINI（eMMC 版），Cortex-A7 792MHz / 512MB |
+| 屏幕 | 4.3 寸 RGB LCD，800×480，GT9147 电容触摸（I2C 地址 `0x14`） |
+| 内核 | Linux 4.1.15，`imx_alientek_emmc_defconfig` |
+| 交叉编译器 | `arm-linux-gnueabihf-gcc` 4.9.4（Linaro 2017.01） |
+| Qt | 5.12.9（板端自带），`linuxfb` 平台插件 + `evdevtouch` |
+| 构建 | GNU Make / qmake |
 
-| 项 | 进入报警 | 退出报警 | 滞回 |
-|---|---|---|---|
-| 温度 | > 30.00 ℃ | ≤ 28.00 ℃ | 2 ℃ |
-| 湿度 | > 65.00 %RH | ≤ 58.00 %RH | 7 %RH |
-
-两个条件**任一**满足即报警——安全类告警用"或"逻辑。高温意味着可能有人被困，
-高湿意味着车窗起雾，二者各自都是独立危险源，要求"同时满足"会放过一半场景。
-
-阈值定义在 `daemon/core/alarm.c` 顶部，单位 0.01：
-
-```c
-#define TEMP_HIGH_100   3000   /* 30.00 ℃ */
-#define TEMP_LOW_100    2800   /* 28.00 ℃ */
-#define HUMI_HIGH_100   6500   /* 65.00 %RH */
-#define HUMI_LOW_100    5800   /* 58.00 %RH */
-```
-
-### 状态流转
-
-```
-                   超阈值                   按按键
-    正常  ────────────────────→  报警中  ────────────→  已消音
-     ↑                             │  ↑                    │
-     │        降到退出阈值          │  │    仍在报警区        │
-     └─────────────────────────────┘  └────────────────────┘
-                                     （温湿度不降，不再响）
-
-    两个条件都退出 → 静音锁存自动解除 → 下次超阈值重新报警
-```
-
-### 滞回
-
-进入和退出使用不同阈值，避免数值在阈值附近抖动时蜂鸣器以秒级频率反复开关。
-
-滞回区间取**传感器噪声的 3~5 倍**。AHT20 温度噪声约 ±0.02 ℃、湿度约 ±0.3 %RH，
-2 ℃ / 7 %RH 有充足余量。测试时可临时改小（例如 63/60），正式运行前改回。
-
-### 静音锁存
-
-按键消音后 `muted = 1` 会**保持**，即使温度继续升高也不再响。
-
-这一点是必要的：否则按下的 500 ms 后新一轮采样就会把报警重新触发，按键等于无效。
-只有当两个条件**全部**恢复正常，`muted` 才清零，为下一次报警重新武装。
-
-### 硬件输出
-
-| 状态 | LED | 蜂鸣器 |
-|---|---|---|
-| 正常 | 灭 | 停 |
-| 报警中 | 300 ms 周期闪烁 | 长鸣 |
-| 已消音 | 灭 | 停 |
-
-**只在状态变化时写设备**（`apply_outputs()` 里的 `last` 判断）。
-否则每 500 ms 重复下发 `'1'` / `'2'` 会导致蜂鸣器断续、LED 节奏错乱。
+> **工具链必须用 4.9.4**。用更高版本编出来的 `.ko` 会因 `vermagic` 不一致被内核拒绝加载。
 
 ---
 
 ## 编译
 
-### 交叉编译（板子上跑）
+### 内核驱动
 
-```bash
-make clean && make
-file car-daemon
-# 期望：ELF 32-bit LSB executable, ARM, EABI5 ...
+```sh
+cd drivers
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
+     KERNELDIR=/path/to/linux-imx-4.1.15
 ```
 
-### 本机编译（PC 上调试逻辑）
+产物：`aht20.ko  led.ko  beep.ko  key.ko  bmp280.ko`
 
-```bash
-make host
-./car-daemon-x86 --quiet
+验证架构：
+
+```sh
+file led.ko     # 必须是 ELF 32-bit LSB relocatable, ARM
 ```
 
-> ARM 与 x86 的 `.o` 不能混用，`make host` 会先 `make clean`。
+### 设备树
 
-### 单元测试
+需在 `arch/arm/boot/dts/imx6ull-alientek-emmc.dts` 中：
 
-```bash
-# 环形缓冲：200 条验证不丢不乱序
-gcc -std=gnu99 -Wall -Wextra -Idaemon/core \
-    -o tests/test_ringbuf tests/test_ringbuf.c daemon/core/ringbuf.c -lpthread
-./tests/test_ringbuf
+1. 关闭厂商节点：`&leds`、`&gpio_keys`、`&tsc` 全部 `status = "disabled"`
+2. 新增自有节点：`myled`、`mybeep`、`mykey`、`aht20@38`、`bmp280@77`
+3. 触摸节点 `goodix_ts@14` 必须有 `pinctrl-names = "default";`
 
-# 报警状态机：12 条覆盖滞回与锁存边界
-gcc -std=gnu99 -Wall -Wextra -Idaemon/core \
-    -o tests/test_alarm tests/test_alarm.c daemon/core/alarm.c
-./tests/test_alarm
+```sh
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- imx6ull-alientek-emmc.dtb
+strings arch/arm/boot/dts/imx6ull-alientek-emmc.dtb | grep mycompany   # 应输出 5 条
+```
+
+### 守护进程
+
+```sh
+cd daemon
+make                        # ARM 版本
+make host                   # x86 版本，用于 PC 上调试逻辑
+```
+
+### Qt 界面
+
+```sh
+cd ui
+/opt/qt5-arm/bin/qmake
+make -j4
 ```
 
 ---
 
-## 部署
+## 部署与启动
 
-### 1. 拷贝到板子
-
-```bash
-# Ubuntu
-make clean && make
-arm-linux-gnueabihf-strip car-daemon     # 可选，减小体积
-sync
+```sh
+# 板端
+/root/start.sh
 ```
 
-```bash
-# 板子（SD 卡传输）
-mount /dev/mmcblk1p1 /mnt/sd
-cp /mnt/sd/car-daemon /root/
-chmod +x /root/car-daemon
-sync
-umount /mnt/sd
+`start.sh` 做的事：
+
+1. 加载五个驱动（已加载则跳过）
+2. 清理残留进程
+3. 后台启动 `car-daemon`
+4. 校验 Modbus 端口 `502` 已监听
+5. 自动探测触摸设备节点并设置 Qt 环境变量
+6. 前台启动 `car-ui`
+
+### 手动分步
+
+```sh
+# 驱动
+insmod aht20.ko; insmod bmp280.ko; insmod led.ko; insmod beep.ko; insmod key.ko
+
+# 守护进程
+nohup /root/car-daemon01 >/dev/null 2>&1 &
+sleep 1
+netstat -ltn | grep ':502'          # 必须有 LISTEN
+
+# Qt 环境
+export QT_QPA_PLATFORM="linuxfb:fb=/dev/fb0"
+export QT_QPA_GENERIC_PLUGINS="evdevtouch"
+export QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS="/dev/input/event2"
+
+# 界面
+/root/car-ui-trend --host 127.0.0.1 --port 502
 ```
 
-> `chmod +x` 不能省。FAT32 不保存权限位。
-
-### 2. 加载驱动
-
-```bash
-insmod aht20.ko
-insmod led.ko
-insmod beep.ko
-insmod key.ko
-insmod bmp280.ko
-```
-
-加载顺序无关。各驱动 probe 成功后会打印：
-
-```
-aht20_driver 0-0038: AHT20 Driver Probed Successfully!
-car_led myled: led ready, gpio=3 active_low=1
-car_buzzer mybeep: buzzer ready, gpio=129 active_low=1
-```
-
-### 3. 运行
-
-```bash
-cd /root
-./car-daemon            # 正常：报警时灯闪 + 蜂鸣器响
-./car-daemon --quiet    # 调试：只闪灯不响
-```
-
-`Ctrl+C` 会触发 `act_all_off()`，灯灭、蜂鸣器停，然后有序退出。
+> UI 连 `127.0.0.1` 而不是板子的 eth0 IP——避免网线拔掉或 IP 未配置时连不上。
 
 ---
 
-## 接口说明
+## 驱动接口
 
-| 设备 | 路径 | 接口 |
-|---|---|---|
-| AHT20 | `/dev/aht20` | `read()` 返回 8 字节 `{int32 temp; int32 humi;}`，单位 0.01 ℃ / 0.01 %RH |
-| LED | `/dev/car_led` | `write()` `'0'` 灭 / `'1'` 亮 / `'2'` 300ms 闪烁 |
-| 蜂鸣器 | `/dev/car_buzzer` | `write()` `'0'` 停 / `'1'` 响 |
-| 按键 | `/dev/input/eventN` | `name = "mykey"`，`EV_KEY` / `KEY_ENTER` |
-| BMP280 | `/sys/bus/iio/devices/iio:deviceN` | `in_temp_input`（℃）、`in_pressure_input`（kPa） |
+| 设备 | 节点 | 操作 | 数据格式 |
+|---|---|---|---|
+| AHT20 | `/dev/aht20` | `read` | 8 字节：`struct { int32_t temp; int32_t humi; }`，单位 0.01 |
+| LED | `/dev/car_led` | `write` 1 字节 | `'0'` 灭 / `'1'` 亮 / `'2'` 300ms 闪烁 |
+| 蜂鸣器 | `/dev/car_buzzer` | `write` 1 字节 | `'0'` 停 / `'1'` 响 |
+| 按键 | `/dev/input/eventN` | `read` | `name="mykey"`，`EV_KEY` / `KEY_ENTER`，按下 `value=1` |
+| BMP280 | `/sys/bus/iio/devices/iio:deviceX/` | `read` | `in_temp_input`（℃）、`in_pressure_input`（kPa） |
 
-按键消音：报警状态下按一次，蜂鸣器立即停止、LED 熄灭。该动作**不改变报警条件**，
-仅锁存静音状态，待温湿度恢复正常后自动解除。
-
-> event 编号在每次重启后会变，程序通过 `EVIOCGNAME` 按名字 `mykey` 查找，
-> 不依赖固定编号。
+**注意**：`eventN` 编号会随驱动加载顺序变化，必须用 `EVIOCGNAME` 按名字 `"mykey"` 查找，不能写死。
 
 ---
 
-## 验收
+## Modbus 寄存器表
 
-```bash
-# 1. 驱动层
-cat /dev/aht20 | hexdump -C -n 8          # 8 字节有效数据
-echo 2 > /dev/car_led                     # LED 闪烁
-echo 1 > /dev/car_buzzer && echo 0 > /dev/car_buzzer
+从站地址 `0.0.0.0:502`，单元号 `1`，功能码 `0x03` / `0x06`。
+所有字段**大端**，MBAP 头 7 字节。
 
-# 2. 单元测试
-./tests/test_ringbuf                      # 200 条全收
-./tests/test_alarm                        # 12 条全过
-
-# 3. 程序
-./car-daemon --quiet
-#   常温：灯灭、不响
-#   捂热传感器：灯闪、打印「>>> 报警触发：高温」
-#   按按键：灯灭、打印「用户按键消音」
-#   松手降温：打印「<<< 报警解除」
-#   再捂热：重新报警（锁存已解除）
-```
-
-### 异常场景
-
-| 场景 | 预期行为 |
-|---|---|
-| 拔掉 AHT20 | 打印 `read failed`，程序不退出，3 次后自动重连 |
-| 插回 AHT20 | 自动恢复采集 |
-| 未加载 `led.ko` | 打印警告，采集与报警逻辑照常运行 |
-| 未加载 `key.ko` | 打印警告，无消音功能，其余正常 |
-| `Ctrl+C` | 灯灭、蜂鸣器停，日志完整落盘 |
-
----
-
-## 技术要点
-
-- **内核态定点运算**：`raw * 20000` 在 32 位下会溢出（温度 > -9℃ 即触发），
-  中间量必须显式转 `s64`；内核态不能用浮点。
-- **环形缓冲 + 条件变量**：容量 64，满时**阻塞生产者而不覆盖**，
-  用 `while` 而非 `if` 等待（防虚假唤醒）。
-- **报警状态机**：滞回 + 静音锁存，纯逻辑无硬件依赖，12 条单元测试覆盖边界。
-- **多线程共享状态**：`g_alarm` 被主线程和按键线程同时读写，用 `pthread_mutex` 保护。
-- **硬件输出幂等**：状态不变不写设备，避免重复下发导致的断续。
-- **日志模块**：`O_APPEND` 原子追加、10 MB 自动轮转、错误级别 `fsync`、
-  单次 `write` 写整行。
-- **设备寻址不写死**：input 设备按 `EVIOCGNAME` 找，避免重启后编号变化。
-- **5 个手写内核驱动**：字符设备（misc）、input 子系统、IIO 框架，覆盖
-  I2C 传输、定时器、中断、等待队列。
-## Modbus TCP 从站
-
-### 连接参数
-
-| 项 | 值 |
-|---|---|
-| 端口 | 502 |
-| 单元标识符 | 1 |
-| 支持功能码 | `0x03` 读保持寄存器、`0x06` 写单个寄存器 |
-| 字节序 | 大端（网络序） |
-
-### 寄存器映射
-
-| 地址 | 名称 | 单位 | 读写 | 说明 |
+| 地址 | 名称 | 单位 | 读写 | 取值范围 |
 |---|---|---|---|---|
-| 0x0000 | 温度 | 0.01 ℃ | R | |
-| 0x0001 | 湿度 | 0.01 %RH | R | |
-| 0x0002 | 报警状态 | — | R | 0 正常 / 1 高温 / 2 高湿 / 3 两者 |
-| 0x0003 | LED | — | R/W | 0 灭 / 1 亮 / 2 闪烁 |
-| 0x0004 | 蜂鸣器 | — | R/W | 0 停 / 1 响 |
-| 0x0005 | 温度阈值 | 0.01 ℃ | R/W | 20.00 ~ 50.00 |
-| 0x0006 | 湿度阈值 | 0.01 %RH | R/W | 30.00 ~ 90.00 |
-| 0x0007 | 运行秒数 | s | R | 16 位，约 18.2 小时后回绕 |
+| `0x0000` | 温度 | 0.01 ℃ | R | -4000 ~ 8500 |
+| `0x0001` | 湿度 | 0.01 %RH | R | 0 ~ 10000 |
+| `0x0002` | 报警状态 | — | R | 0 正常 / 1 高温 / 2 高湿 / 3 两者 |
+| `0x0003` | LED | — | R/W | 0 灭 / 1 亮 / 2 闪烁 |
+| `0x0004` | 蜂鸣器 | — | R/W | 0 停 / 1 响 |
+| `0x0005` | 温度阈值 | 0.01 ℃ | R/W | 2000 ~ 5000 |
+| `0x0006` | 湿度阈值 | 0.01 %RH | R/W | 3000 ~ 9000 |
+| `0x0007` | 运行秒数 | s | R | 0 ~ 65535 |
 
-### 异常响应
+异常响应：`fc | 0x80` + 错误码（`0x01` 非法功能码 / `0x02` 非法地址 / `0x03` 非法数据值）。
 
-| 码 | 含义 | 触发条件 |
-|---|---|---|
-| `0x01` | 非法功能码 | 非 0x03 / 0x06 |
-| `0x02` | 非法数据地址 | 地址越界，或写只读寄存器 |
-| `0x03` | 非法数据值 | 寄存器数量或取值超范围 |
+### 联调示例
 
-### 并发模型
-
-`epoll` + 单线程事件循环，单进程最多 32 个并发连接。每个连接独立接收缓冲区，
-按 MBAP 长度字段切帧，正确处理 TCP 粘包与半包。
-
-寄存器读写由 `pthread_mutex_t` 保护，锁内只做内存拷贝，不在持锁期间做网络 I/O。
-
-### 联调
-
-```bash
-# 读全部 8 个寄存器
+```sh
+# 读 8 个寄存器
 mbpoll -m tcp -a 1 -r 1 -c 8 -t 4 192.168.1.100
 
-# 写寄存器（LED 闪烁）
-mbpoll -m tcp -a 1 -t 4 -r 4 192.168.1.100 2
+# 或者用自带脚本
+python3 scripts/modbus_client.py 192.168.1.100 read 0 8
+python3 scripts/modbus_client.py 192.168.1.100 write 3 2      # LED 闪烁
+python3 scripts/modbus_client.py 192.168.1.100 write 5 2000   # 温度阈值 20℃
 ```
 
-### 压测结果
+---
 
-10 客户端并发、持续 60 秒：
+## 应用层设计
+
+### 报警状态机
 
 ```
-成功 11870  失败 0  成功率 100.00%
-平均 QPS 197.5
-压测前后 fd 数量不变，RSS 稳定
+             temp > 30 或 humi > 65
+   ┌────────┐ ─────────────────────► ┌────────┐
+   │ 正常   │                        │ 报警   │
+   │Normal  │ ◄───────────────────── │ Alarm  │
+   └────────┘   temp < 28 且 humi<58 └────────┘
+       ▲                                  │
+       │                                  │ 按下物理按键
+       │                                  ▼
+       │                            ┌──────────┐
+       └────────────────────────────│ 静音 Muted│
+              环境恢复正常才解除锁存  └──────────┘
 ```
 
-板子：i.MX6ULL @792MHz / 512MB DDR3。
-更详细的排错过程见 [`docs/调试记录.md`](docs/调试记录.md)。
+关键设计：
+
+- **滞回**：进入用高阈值（30℃ / 65%RH），退出用低阈值（28℃ / 58%RH），防止在阈值附近反复抖动
+- **静音锁存**：按键消音后，即使温度继续升高也不再响；只有环境**完全恢复**才解锁，否则下一帧数据又会重新触发
+- **位掩码**：`reason = (heat ? 1 : 0) | (humid ? 2 : 0)`，两个条件用"或"，任一超标即报警
+
+### 线程模型
+
+| 线程 | 职责 | 同步方式 |
+|---|---|---|
+| 主线程 | 采集循环、报警计算、硬件输出 | `pthread_mutex_t g_lock` 保护共享状态 |
+| 按键线程 | 监听 `/dev/input/eventN`，回调消音 | 同上锁 |
+| Modbus 线程 | epoll 事件循环，多客户端 | 锁内取寄存器快照 |
+
+**只在状态变化时写硬件**（`static int last_led/last_beep`），否则每 500ms 重复写会让蜂鸣器断续、LED 节奏错乱。
+
+---
+
+## 测试与验证
+
+### 单元测试（PC 上跑，不依赖硬件）
+
+```sh
+gcc -std=gnu99 -Idaemon/core -o /tmp/test_alarm tests/test_alarm.c daemon/core/alarm.c
+/tmp/test_alarm        # 12 条用例，应输出 ALL PASSED
+```
+
+### 功能验收
+
+| # | 操作 | 预期 |
+|---|---|---|
+| 1 | `cat /dev/aht20 \| hexdump -C -n 8` | 8 字节数据，与室温一致 |
+| 2 | `echo 1 > /dev/car_led` | 灯亮 |
+| 3 | `echo 2 > /dev/car_led` | 灯 300ms 周期闪烁 |
+| 4 | `echo 1 > /dev/car_buzzer` | 响；`echo 0` 停 |
+| 5 | `evtest /dev/input/eventN` | 按下/松开各上报一次 `KEY_ENTER` |
+| 6 | `python3 scripts/modbus_client.py 127.0.0.1 read 0 8` | 8 个寄存器全部返回 |
+| 7 | 阈值改成 2000（20℃） | 5 秒内界面变红、蜂鸣器响、LED 闪 |
+| 8 | 按板上 KEY | 蜂鸣器停，界面红色保留 |
+| 9 | `killall car-daemon01` | UI 2 秒内显示"断线"，重启后自动恢复 |
+| 10 | 断电重启 | 上电后驱动/进程自动就绪 |
+
+### 压测
+
+```sh
+python3 scripts/stress.py 192.168.1.100 10 60     # 10 客户端 × 60 秒
+```
+
+---
+
+## 排错
+
+| 现象 | 检查 |
+|---|---|
+| UI 显示"连接失败" | `netstat -ltn \| grep :502`；`pidof car-daemon01` |
+| 触摸无反应 | `grep -i touch /proc/bus/input/devices`；`echo $QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS` |
+| 温度不变 / 读失败 | `cat /dev/aht20 \| hexdump -C -n 8`；`lsmod`；`dmesg \| tail` |
+| `insmod` 报 `-16` | `cat /sys/kernel/debug/gpio`，看引脚被谁占用 |
+| `insmod` 报 `invalid module format` | 编译器版本或 `.config` 与内核不一致，检查 `vermagic` |
+| 蜂鸣器一加载就响 | 设备树极性写反，改 `GPIO_ACTIVE_LOW` |
+| 蜂鸣器杀掉进程后还在响 | 退出路径必须调用 `act_all_off()` |
+| UI 卡顿 | 历史曲线点数无上限，限制在 600 点以内 |
+| `make` 报 `缺失分隔符` | 配方行必须是 Tab，不是空格 |
+
+---
+
+## 踩坑记录
+
+开发过程中遇到的、值得记下来的问题（完整版见 `docs/调试记录.md`）：
+
+1. **温度显示 -19.86℃**：`raw_temp * 20000` 在 32 位下溢出回绕，加 `(s64)` 强转后正常
+2. **`insmod` 报 `-EBUSY`**：厂商 `gpio-leds` 节点抢先 `gpio_request` 了同一引脚，需 `status = "disabled"`
+3. **`pinctrl` 组抢引脚**：同一 GPIO 出现在两个组里，后 probe 的设备覆盖先 probe 的
+4. **`dtc` 报 `yylloc` 多重定义**：老内核 + GCC 10，需给 `HOSTCFLAGS` 加 `-fcommon`
+5. **`Unknown symbol __aeabi_ldivmod`**：ARM32 上 64 位除法会调用 libgcc，内核不提供，改用 `div_s64()`
+6. **气压 25921 kPa**：BMP280 补偿函数返回 Q24.8 定点数，漏了 `>> 8`
+7. **`iio_device_register` 空指针 Oops**：定义了 `read_raw` 却没挂到 `struct iio_info`
+8. **触摸无反应**：设备树 `reg` 写成 `0x5d`（实际硬件 `0x14`），且缺 `pinctrl-names`
 
 ---
 
 ## 已知限制
 
-- 采集间隔固定 500 ms，未做成配置项
-- 环形缓冲满时阻塞生产者，未实现丢弃策略
-- 报警阈值编译期固定，未支持运行时修改
-- 单进程架构，UI 与采集耦合（W5 可演进为守护进程 + 界面双进程）
-- 气压数据已能读取，尚未接入业务逻辑
+- 单进程单实例：同时只允许一个 daemon 运行（无 pidfile 互斥）
+- Modbus 只实现 `0x03` / `0x06`，不支持 `0x01`（线圈）与 `0x10`（批量写）
+- 历史数据仅保存在内存与 CSV，未做持久化查询
+- UI 未实现横竖屏适配，仅固定 800×480
+- 无 OTA 升级能力
 
 ---
 
-## 路线图
+## 支持的硬件
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| W1 | 环境搭建、日志、HAL、环形缓冲、采集线程 | ✅ |
-| W2 | 报警状态机、LED/蜂鸣器联动、按键消音 | ✅ |
-| W3 | Modbus TCP 从站（0x03 / 0x06） | 🚧 |
-| W4 | Qt 界面：仪表盘 + 历史数据 | ⬜ |
-| W5 | 开机自启、压测、部署文档 | ⬜ |
+| 外设 | 型号 | 接口 | 地址/引脚 |
+|---|---|---|---|
+| 温湿度 | AHT20 | I2C1 | `0x38` |
+| 气压 | BMP280 | I2C1 | `0x77` |
+| LED | — | GPIO1_IO03 | 低有效 |
+| 蜂鸣器 | — | GPIO5_IO01（SNVS） | 低有效 |
+| 按键 | — | GPIO1_IO18 | 低有效，外部上拉 |
+| 触摸 | GT9147 | I2C2 | `0x14` |
 
 ---
 
-## 许可
+## License
 
-个人学习项目，代码可自由参考。
+GPL-2.0（内核驱动部分） / MIT（应用层代码）
