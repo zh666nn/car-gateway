@@ -11,7 +11,8 @@ SRCS := daemon/main.c \
         daemon/core/ringbuf.c \
         daemon/core/alarm.c \
         daemon/core/collector.c \
-        daemon/core/keywatcher.c
+        daemon/core/keywatcher.c \
+        daemon/net/modbus.c
 OBJS := $(SRCS:.c=.o)
 
 TARGET := car-daemon

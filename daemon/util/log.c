@@ -17,6 +17,11 @@ static int             g_fd = -1;
 static char            g_path[256];
 static int             g_min_level = LOG_DEBUG;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_console = 0;
+void log_set_console(int on)
+{
+    g_console = on;
+}
 
 static const char *level_name(int level)
 {
@@ -94,7 +99,8 @@ void log_write(int level, const char *file, int line, const char *fmt, ...)
         return;
     if (len >= (int)sizeof(linebuf))       /* 被截断时防止越界读 */
         len = sizeof(linebuf) - 1;
-
+    if (g_console)
+        fputs(msg, stderr);
     pthread_mutex_lock(&g_lock);
 
     if (g_fd < 0)

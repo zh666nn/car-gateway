@@ -7,7 +7,7 @@ enum log_level {
     LOG_WARN,
     LOG_ERROR,
 };
-
+void log_set_console(int on);
 void log_init(const char *path);
 void log_close(void);
 void log_write(int level, const char *file, int line, const char *fmt, ...)

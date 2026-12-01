@@ -5,8 +5,21 @@
 void alarm_init(struct alarm *a)
 {
     memset(a, 0, sizeof(*a));
+    a->temp_high = TEMP_HIGH_100;
+    a->temp_low  = TEMP_LOW_100;
+    a->humi_high = HUMI_HIGH_100;
+    a->humi_low  = HUMI_LOW_100;
 }
+void alarm_set_threshold(struct alarm *a, int temp_high, int humi_high)
+{
+    if (temp_high <= 0 || humi_high <= 0)
+        return;
 
+    a->temp_high = temp_high;
+    a->temp_low  = temp_high - (TEMP_HIGH_100 - TEMP_LOW_100);   /* 保持 2 ℃ 滞回 */
+    a->humi_high = humi_high;
+    a->humi_low  = humi_high - (HUMI_HIGH_100 - HUMI_LOW_100);   /* 保持 7 % 滞回 */
+}
 /*
  * 每来一个采样点调用一次。
  *
@@ -19,15 +32,15 @@ void alarm_on_value(struct alarm *a, int32_t temp, int32_t humi)
     int humid;
     int reason;
 
-    if (a->reason & REASON_HEAT)
-        heat = (temp > TEMP_LOW_100);
+      if (a->reason & REASON_HEAT)
+        heat = (temp > a->temp_low);        /* 已在报警，用低阈值判断退出 */
     else
-        heat = (temp > TEMP_HIGH_100);
+        heat = (temp > a->temp_high);
 
     if (a->reason & REASON_HUMID)
-        humid = (humi > HUMI_LOW_100);
+        humid = (humi > a->humi_low);
     else
-        humid = (humi > HUMI_HIGH_100);
+        humid = (humi > a->humi_high);
 
     reason = (heat ? REASON_HEAT : 0) | (humid ? REASON_HUMID : 0);
 

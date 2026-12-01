@@ -16,12 +16,17 @@ enum alarm_reason {
 };
 
 struct alarm {
-    int reason;    /* 当前触发的条件（位掩码，带滞回） */
-    int enabled;   /* reason != 0 */
-    int muted;     /* 用户按键消音，条件全部恢复后自动清零 */
-    int active;    /* enabled && !muted —— 真正要响、要闪的状态 */
+    int temp_high;   /* 0.01 ℃ */
+    int temp_low;
+    int humi_high;   /* 0.01 %RH */
+    int humi_low;
+    int reason;
+    int enabled;
+    int muted;
+    int active;
 };
 
+void alarm_set_threshold(struct alarm *a, int temp_high, int humi_high);
 void        alarm_init(struct alarm *a);
 void        alarm_on_value(struct alarm *a, int32_t temp, int32_t humi);
 void        alarm_on_key(struct alarm *a);
